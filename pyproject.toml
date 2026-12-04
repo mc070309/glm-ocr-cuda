@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glm-ocr-cuda"
+version = "0.1.0"
+description = "Blackwell sm_120 MXFP8 + Native Layer-16 MTP CUDA C++ inference engine for zai-org/GLM-OCR"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10.0",
+    "tokenizers>=0.19",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]

@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+build-*/
+*.egg-info/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local model weights & temporary dumps
+models/
+*.safetensors
+*.gguf
+*.bin
+*.rgb
+*.f32
+
+# IDE / OS
+.vscode/
+.vs/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
