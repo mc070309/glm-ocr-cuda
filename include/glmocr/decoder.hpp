@@ -60,7 +60,8 @@ public:
         cudaStream_t   stream,
         bool           use_mxfp8,
         int32_t        logits_rows,    // 0 = skip lm_head, 1 = last token only, M = all M tokens
-        int32_t*       dev_pred_ids) const;
+        int32_t*       dev_pred_ids,
+        const int32_t* dev_kv_offset = nullptr) const;
 
     // Run Layer-16 MTP on (e_emb [M, 1536], h_prev [M, 1536]) -> writes Layer-16 hidden out_h [M, 1536]
     // and updates MTP KV cache at [mtp_kv_offset .. mtp_kv_offset + M).
@@ -79,7 +80,8 @@ public:
         bool           use_mxfp8,
         bf16*          out_h,          // [M, 1536]
         int32_t        logits_rows,    // 0 = KV populate only, 1 = last token draft
-        int32_t*       dev_pred_ids) const;
+        int32_t*       dev_pred_ids,
+        const int32_t* dev_kv_offset = nullptr) const;
 
     // Convenience helper: embed lookup on device token IDs [M] -> [M, 1536]
     void embed_tokens(
@@ -104,7 +106,8 @@ private:
         bf16*          v_cache,
         float*         split_scratch,
         GpuArena&      arena,
-        cudaStream_t   stream) const;
+        cudaStream_t   stream,
+        const int32_t* dev_kv_offset = nullptr) const;
 
     void run_layer_mxfp8_decode(
         const DecoderLayerWeights& layer,
@@ -121,7 +124,8 @@ private:
         bf16*          v_cache,
         float*         split_scratch,
         GpuArena&      arena,
-        cudaStream_t   stream) const;
+        cudaStream_t   stream,
+        const int32_t* dev_kv_offset = nullptr) const;
 
     void run_layer_mxfp8_prefill(
         const DecoderLayerWeights& layer,

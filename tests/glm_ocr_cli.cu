@@ -2,6 +2,7 @@
 #include "glmocr/engine.hpp"
 #include "glmocr/model_loader.hpp"
 
+#include <cuda_profiler_api.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
         bool use_mx_dec = false;
         bool compare_all = false;
         bool sweep_mtp = false;
+        bool profile_range = false;
         std::vector<int32_t> prefix_ids;
         std::vector<int32_t> suffix_ids;
 
@@ -84,6 +86,7 @@ int main(int argc, char** argv) {
             else if (a == "--out-dir" && i + 1 < argc)    out_dir = argv[++i];
             else if (a == "--compare-all")                compare_all = true;
             else if (a == "--sweep-mtp")                  sweep_mtp = true;
+            else if (a == "--profile-range")              profile_range = true;
         }
 
         if (rgb_path.empty()) {
@@ -242,7 +245,21 @@ int main(int argc, char** argv) {
             gopt.use_mxfp8_decoder = use_mx_dec;
             gopt.mtp_draft_k       = mtp_k;
 
+            if (profile_range) {
+                // Warmup once so cuBLASLt plans & GPU clocks are hot before profiling!
+                GenerateOptions wopt = gopt;
+                wopt.max_new_tokens = 16;
+                engine.generate_ocr(rgb.data(), H, W, prefix_ids, suffix_ids, wopt);
+                GLMOCR_CUDA_CHECK(cudaDeviceSynchronize());
+                cudaProfilerStart();
+            }
+
             auto r = engine.generate_ocr(rgb.data(), H, W, prefix_ids, suffix_ids, gopt);
+
+            if (profile_range) {
+                GLMOCR_CUDA_CHECK(cudaDeviceSynchronize());
+                cudaProfilerStop();
+            }
             print_result("GLM-OCR Run", r);
             if (!out_ids_path.empty()) write_ids(out_ids_path, r.generated_ids);
         }

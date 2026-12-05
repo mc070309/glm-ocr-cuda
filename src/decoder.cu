@@ -78,7 +78,8 @@ void TextDecoder::run_layer_bf16(
     const bf16* next_pre_ln_w, bf16* next_norm_out,
     const int32_t* dev_pos_t, const int32_t* dev_pos_h, const int32_t* dev_pos_w,
     int32_t M, int32_t kv_offset, bf16* k_cache, bf16* v_cache,
-    float* split_scratch, GpuArena& arena, cudaStream_t stream) const {
+    float* split_scratch, GpuArena& arena, cudaStream_t stream,
+    const int32_t* dev_kv_offset) const {
 
     const auto& cfg   = weights_.cfg;
     const int32_t D   = cfg.text_hidden;        // 1536
@@ -103,9 +104,9 @@ void TextDecoder::run_layer_bf16(
         gemm_.gemm_bf16_nt(norm_in, layer.qkv_w, qkv, M, QKV, D, stream);
         launch_decoder_qkv_mrope_kvwrite(
             qkv, dev_pos_t, dev_pos_h, dev_pos_w, q, k_cache, v_cache,
-            M, kv_offset, Hq, Hkv, hd, cfg.mrope_sec[0], cfg.mrope_sec[1], cfg.text_rope_theta, stream);
+            M, kv_offset, Hq, Hkv, hd, cfg.mrope_sec[0], cfg.mrope_sec[1], cfg.text_rope_theta, stream, dev_kv_offset);
         launch_decoder_causal_gqa_bf16(
-            q, k_cache, v_cache, attn_out, split_scratch, M, kv_offset, Hq, Hkv, hd, scl, stream);
+            q, k_cache, v_cache, attn_out, split_scratch, M, kv_offset, Hq, Hkv, hd, scl, stream, dev_kv_offset);
         gemm_.gemm_bf16_nt(attn_out, layer.o_w, sub_out, M, D, Qd, stream);
     }
 
@@ -131,7 +132,7 @@ void TextDecoder::run_layer_bf16(
 
 // -----------------------------------------------------------------------------
 // Single Decoder Layer — Blackwell W8A16 MXFP8 Decode GEMV (M = 1..8)
-// Reads MXFP8 weights ONCE from HBM (1.03 B/param) and reuses across all M tokens!
+// Reads MXFP8 weights ONCE from GDDR7 (1.03 B/param) and reuses across all M tokens!
 // -----------------------------------------------------------------------------
 void TextDecoder::run_layer_mxfp8_decode(
     const DecoderLayerWeights& layer,
@@ -139,7 +140,8 @@ void TextDecoder::run_layer_mxfp8_decode(
     const bf16* next_pre_ln_w, bf16* next_norm_out,
     const int32_t* dev_pos_t, const int32_t* dev_pos_h, const int32_t* dev_pos_w,
     int32_t M, int32_t kv_offset, bf16* k_cache, bf16* v_cache,
-    float* split_scratch, GpuArena& arena, cudaStream_t stream) const {
+    float* split_scratch, GpuArena& arena, cudaStream_t stream,
+    const int32_t* dev_kv_offset) const {
 
     const auto& cfg   = weights_.cfg;
     const int32_t D   = cfg.text_hidden;
@@ -164,9 +166,9 @@ void TextDecoder::run_layer_mxfp8_decode(
         gemm_.gemv_mxfp8_w8a16(norm_in, layer.qkv_mxfp8, qkv, M, QKV, D, stream);
         launch_decoder_qkv_mrope_kvwrite(
             qkv, dev_pos_t, dev_pos_h, dev_pos_w, q, k_cache, v_cache,
-            M, kv_offset, Hq, Hkv, hd, cfg.mrope_sec[0], cfg.mrope_sec[1], cfg.text_rope_theta, stream);
+            M, kv_offset, Hq, Hkv, hd, cfg.mrope_sec[0], cfg.mrope_sec[1], cfg.text_rope_theta, stream, dev_kv_offset);
         launch_decoder_causal_gqa_bf16(
-            q, k_cache, v_cache, attn_out, split_scratch, M, kv_offset, Hq, Hkv, hd, scl, stream);
+            q, k_cache, v_cache, attn_out, split_scratch, M, kv_offset, Hq, Hkv, hd, scl, stream, dev_kv_offset);
         gemm_.gemv_mxfp8_w8a16(attn_out, layer.o_mxfp8, sub_out, M, D, Qd, stream);
     }
 
@@ -290,10 +292,11 @@ void TextDecoder::forward_main(
     bf16* hidden_inout,
     const int32_t* dev_pos_t, const int32_t* dev_pos_h, const int32_t* dev_pos_w,
     int32_t M, int32_t kv_offset, KvCache& kv, GpuArena& arena, cudaStream_t stream,
-    bool use_mxfp8, int32_t logits_rows, int32_t* dev_pred_ids) const {
+    bool use_mxfp8, int32_t logits_rows, int32_t* dev_pred_ids,
+    const int32_t* dev_kv_offset) const {
 
     if (M <= 0) return;
-    if (kv_offset + M > kv.max_seq_len()) {
+    if (dev_kv_offset == nullptr && kv_offset + M > kv.max_seq_len()) {
         throw std::runtime_error("TextDecoder::forward_main: KV cache capacity exceeded");
     }
 
@@ -305,7 +308,7 @@ void TextDecoder::forward_main(
         if (!weights_.has_bf16) throw std::runtime_error("TextDecoder: BF16 weights not loaded");
         bf16*  norm_in = arena.alloc<bf16>(static_cast<size_t>(M) * D);
         float* split_scratch = (M <= 8)
-            ? arena.alloc<float>(static_cast<size_t>(M) * cfg.text_num_heads * 16 * (cfg.text_head_dim + 2))
+            ? arena.alloc<float>(static_cast<size_t>(M) * cfg.text_num_heads * 32 * (cfg.text_head_dim + 2))
             : nullptr;
 
         launch_rms_norm(hidden_inout, weights_.decoder_layers[0].input_ln_w, norm_in, M, D, cfg.text_rms_eps, stream);
@@ -316,13 +319,13 @@ void TextDecoder::forward_main(
                 has_next ? weights_.decoder_layers[l + 1].input_ln_w : nullptr,
                 has_next ? norm_in : nullptr,
                 dev_pos_t, dev_pos_h, dev_pos_w, M, kv_offset,
-                kv.k_layer(l), kv.v_layer(l), split_scratch, arena, stream);
+                kv.k_layer(l), kv.v_layer(l), split_scratch, arena, stream, dev_kv_offset);
         }
     } else if (M <= 8) {
         if (!weights_.has_mxfp8) throw std::runtime_error("TextDecoder: MXFP8 weights not loaded");
         bf16*  norm_in = arena.alloc<bf16>(static_cast<size_t>(M) * D);
         float* split_scratch = arena.alloc<float>(
-            static_cast<size_t>(M) * cfg.text_num_heads * 16 * (cfg.text_head_dim + 2));
+            static_cast<size_t>(M) * cfg.text_num_heads * 32 * (cfg.text_head_dim + 2));
 
         launch_rms_norm(hidden_inout, weights_.decoder_layers[0].input_ln_w, norm_in, M, D, cfg.text_rms_eps, stream);
         for (int32_t l = 0; l < cfg.text_layers; ++l) {
@@ -332,7 +335,7 @@ void TextDecoder::forward_main(
                 has_next ? weights_.decoder_layers[l + 1].input_ln_w : nullptr,
                 has_next ? norm_in : nullptr,
                 dev_pos_t, dev_pos_h, dev_pos_w, M, kv_offset,
-                kv.k_layer(l), kv.v_layer(l), split_scratch, arena, stream);
+                kv.k_layer(l), kv.v_layer(l), split_scratch, arena, stream, dev_kv_offset);
         }
     } else {
         if (!weights_.has_mxfp8) throw std::runtime_error("TextDecoder: MXFP8 weights not loaded");
@@ -370,13 +373,14 @@ void TextDecoder::forward_mtp(
     const bf16* e_emb, const bf16* h_prev,
     const int32_t* dev_pos_t, const int32_t* dev_pos_h, const int32_t* dev_pos_w,
     int32_t M, int32_t mtp_kv_offset, KvCache& kv, GpuArena& arena, cudaStream_t stream,
-    bool use_mxfp8, bf16* out_h, int32_t logits_rows, int32_t* dev_pred_ids) const {
+    bool use_mxfp8, bf16* out_h, int32_t logits_rows, int32_t* dev_pred_ids,
+    const int32_t* dev_kv_offset) const {
 
     if (M <= 0) return;
     if (!weights_.has_mtp || !kv.has_mtp()) {
         throw std::runtime_error("TextDecoder::forward_mtp: MTP weights or MTP KV cache not available");
     }
-    if (mtp_kv_offset + M > kv.max_seq_len()) {
+    if (dev_kv_offset == nullptr && mtp_kv_offset + M > kv.max_seq_len()) {
         throw std::runtime_error("TextDecoder::forward_mtp: MTP KV cache capacity exceeded");
     }
 
@@ -415,22 +419,22 @@ void TextDecoder::forward_mtp(
     if (!use_mxfp8) {
         bf16*  norm_in = arena.alloc<bf16>(static_cast<size_t>(M) * D);
         float* split_scratch = (M <= 8)
-            ? arena.alloc<float>(static_cast<size_t>(M) * cfg.text_num_heads * 16 * (cfg.text_head_dim + 2))
+            ? arena.alloc<float>(static_cast<size_t>(M) * cfg.text_num_heads * 32 * (cfg.text_head_dim + 2))
             : nullptr;
         launch_rms_norm(out_h, mtp.layer.input_ln_w, norm_in, M, D, cfg.text_rms_eps, stream);
         run_layer_bf16(
             mtp.layer, out_h, norm_in, nullptr, nullptr,
             dev_pos_t, dev_pos_h, dev_pos_w, M, mtp_kv_offset,
-            kv.mtp_k(), kv.mtp_v(), split_scratch, arena, stream);
+            kv.mtp_k(), kv.mtp_v(), split_scratch, arena, stream, dev_kv_offset);
     } else if (M <= 8) {
         bf16*  norm_in = arena.alloc<bf16>(static_cast<size_t>(M) * D);
         float* split_scratch = arena.alloc<float>(
-            static_cast<size_t>(M) * cfg.text_num_heads * 16 * (cfg.text_head_dim + 2));
+            static_cast<size_t>(M) * cfg.text_num_heads * 32 * (cfg.text_head_dim + 2));
         launch_rms_norm(out_h, mtp.layer.input_ln_w, norm_in, M, D, cfg.text_rms_eps, stream);
         run_layer_mxfp8_decode(
             mtp.layer, out_h, norm_in, nullptr, nullptr,
             dev_pos_t, dev_pos_h, dev_pos_w, M, mtp_kv_offset,
-            kv.mtp_k(), kv.mtp_v(), split_scratch, arena, stream);
+            kv.mtp_k(), kv.mtp_v(), split_scratch, arena, stream, dev_kv_offset);
     } else {
         const int32_t pad_M = static_cast<int32_t>(align_up(static_cast<size_t>(M), 128));
         fp8_e4m3* act_fp8 = arena.alloc<fp8_e4m3>(static_cast<size_t>(pad_M) * D);

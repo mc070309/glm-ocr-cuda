@@ -7,11 +7,12 @@
 [![CUDA](https://img.shields.io/badge/CUDA-Blackwell%20sm__120-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![Precision](https://img.shields.io/badge/Precision-OCP%20MXFP8%20(VEC32__UE8M0)-2EA043?style=flat-square)]()
 [![Speculative](https://img.shields.io/badge/Speculative-Native%20Layer--16%20MTP-58A6FF?style=flat-square)]()
-[![Speedup](https://img.shields.io/badge/vs%20llama.cpp%20Q8__0-2.06x%20Faster-F0883E?style=flat-square)]()
+[![Speedup](https://img.shields.io/badge/vs%20llama.cpp%20Q8__0-2.68x%20Faster-F0883E?style=flat-square)]()
+[![GPU Active](https://img.shields.io/badge/Nsight%20GPU%20Active-96.3%25-39D353?style=flat-square)]()
 [![VRAM](https://img.shields.io/badge/Weights%20VRAM-1.19%20GB-BC8CFF?style=flat-square)]()
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-*Reads official `model.safetensors` directly &bull; **641 tok/s** peak decode on RTX 5060 Laptop &bull; **2.06&times; faster than `llama.cpp` Q8_0** with 100% identical OCR text*
+*Reads official `model.safetensors` directly &bull; **829–836 tok/s** decode on RTX 5060 Laptop (GDDR7) &bull; **2.68&times; faster than `llama.cpp` Q8_0** with 100% identical OCR text*
 
 </div>
 
@@ -23,10 +24,11 @@
 
 ## Why `glm-ocr-cuda`?
 
-1. **Unlocks GLM-OCR's Hidden Layer-16 MTP (`NextN`) Speculative Head** — Both HuggingFace `transformers` (`modeling_glm_ocr.py`) and `llama.cpp` (`glm4.cpp`) skip `model.language_model.layers.16.*` completely. We wire this built-in 35M-param layer (sharing `embed_tokens` & `lm_head` with the main model to save 364 MB VRAM) with a dedicated 1-layer KV cache and **100% mathematically lossless greedy verification**, achieving **86.5%–89.9% draft acceptance (`3.60–3.70 tok/step` at `K=3`)**.
-2. **Zero-Quantization Blackwell OCP MXFP8 (`VEC32_UE8M0`) Pipeline** — RMSNorm, Sandwich PostNorm+Res+PreNorm, SwiGLU, and hand-written PTX `m16n8k32.e4m3` FP8 FlashAttention all write `128×4` swizzled MXFP8 directly with **zero standalone activation quantization kernels**, cutting total model weights to **1.19 GB VRAM**.
-3. **Vectorized W8A16 MXFP8 Decode GEMV (`M = 1..8`)** — Reads MXFP8 weights **once** from HBM (`1.03 B/param`) via 64-bit/128-bit loads and reuses them across all `M = K + 1` parallel MTP verification tokens (including the 59,392-vocab `lm_head`), saturating **328 GB/s** (~1.94&times; vs BF16) on RTX 5060 GDDR7.
-4. **Zero PyTorch Runtime Dependency** — Pure C++20/CUDA 20 shared library (`glmocr_cuda.dll`) + `pip install -e .` Python package depending only on `numpy`, `Pillow`, and `tokenizers`.
+1. **Unlocks GLM-OCR's Hidden Layer-16 MTP (`NextN`) Speculative Head** — Both HuggingFace `transformers` (`modeling_glm_ocr.py`) and `llama.cpp` (`glm4.cpp`) skip `model.language_model.layers.16.*` completely. We wire this built-in 35M-param layer (sharing `embed_tokens` & `lm_head` with the main model to save 364 MB VRAM) with a dedicated 1-layer KV cache and **100% mathematically lossless greedy verification**, achieving **86.5%–90.9% draft acceptance (`3.60–4.29 tok/step` at `K=3..4`)**.
+2. **Fused Zero-Recapture CUDA Mega-Graph (`96.3%` GPU Active)** — Dynamic device-side `dev_kv_offset` lets us capture **all `K` sequential MTP draft steps + the parallel `(K+1)` 16-layer Main Verify pass into a single `cudaGraphLaunch`** (~190 kernels, zero intermediate CPU-GPU syncs), cutting Decode GPU idle bubbles **6.9&times;** (`120.2 ms` &rarr; `17.4 ms` in Nsight Systems).
+3. **Zero-Quantization Blackwell OCP MXFP8 (`VEC32_UE8M0`) Pipeline** — RMSNorm, Sandwich PostNorm+Res+PreNorm, SwiGLU, and hand-written PTX `m16n8k32.e4m3` FP8 FlashAttention all write `128×4` swizzled MXFP8 directly with **zero standalone activation quantization kernels**, cutting total model weights to **1.19 GB VRAM**.
+4. **GDDR7-Saturated W8A16 GEMV + Register-Only GQA FlashDecoding** — Vectorized 64/128-bit W8A16 MXFP8 GEMV (`M = 1..8`) reads weights **once** from GDDR7 (`1.03 B/param`) across all `M` verification tokens, paired with zero-SMEM register-only 32-split GQA 2:1 FlashDecoding (`8×` KV reuse at `M=4`) and 2-stage multi-SM `float4` GPU Argmax (**33&times;** faster, `0.78 ms`).
+5. **Zero PyTorch Runtime Dependency** — Pure C++20/CUDA 20 shared library (`glmocr_cuda.dll`) + `pip install -e .` Python package depending only on `numpy`, `Pillow`, and `tokenizers`.
 
 ---
 
@@ -58,32 +60,46 @@ flowchart LR
 
 ## Benchmarks (NVIDIA GeForce RTX 5060 Laptop GPU, Blackwell `sm_120`, 26 SMs)
 
-### 1. Head-to-Head vs `llama.cpp` (`896×896` Document, `L = 1036`, `354–356` Tokens)
+### 1. Head-to-Head vs `llama.cpp` (`896×896` Document, `L = 1036`, `354–355` Tokens)
 
 Both engines run at **8-bit weight precision** on the same GPU and image (`Exact string match: True`):
 
 | Stage | `llama.cpp` (`Q8_0` + `mmproj-Q8_0`, FA + CUDA Graph) | `glm_ocr_cuda` (`MXFP8 + MTP-3`, Python) | Speedup |
 | :--- | :---: | :---: | :---: |
-| **Vision Encode (24L CogViT)** | 379.0 ms | **133.6 ms** | **2.84&times;** |
-| **Prompt Prefill (`L = 1036`)** | 46.0 ms (img) / 99.3 ms (incl. text + overhead) | **21.3 ms** | **2.16&times; – 4.67&times;** |
-| **Decode (`354–356 tok`)** | 1056.1 ms (`335.2 tok/s`) | **591.2 ms (`600.5 tok/s`)** *(peak `641.2 tok/s`)* | **1.79&times;** |
-| **Total Inference Time** | **1534.4 ms** | **746.1 ms** (`753.3 ms` Python E2E) | **2.06&times;** |
+| **Vision Encode (24L CogViT)** | 378.0 ms | **109.5 ms** | **3.45&times;** |
+| **Prompt Prefill (`L = 1036`)** | 49.0 ms (img) / 96.8 ms (incl. text + overhead) | **20.7 ms** | **2.37&times; – 4.68&times;** |
+| **Decode (`354–355 tok`)** | 1017.8 ms (`347.8 tok/s`) | **426.9 ms (`829.2 tok/s`)** *(C++ CLI `836 tok/s`)* | **2.38&times;** |
+| **Total Inference Time** | **1492.6 ms** | **557.1 ms** (`562.2 ms` Python E2E) | **2.68&times;** |
 | **OCR Output Parity** | Reference | **100% Exact String Match** | Lossless |
 
-### 2. Native Layer-16 MTP Draft Length Sweep (`K = 0..7`)
+### 2. Nsight Systems (`nsys`) Profiling Breakdown (`896×896`, Full MXFP8 + MTP-3)
+
+Verified with NVIDIA Nsight Systems (`--cuda-graph-trace=node --capture-range=cudaProfilerApi`):
+
+| Metric / Hotspot Kernel | Before Optimization | After Optimization | Gain |
+| :--- | :---: | :---: | :---: |
+| **Full-Page Wall Time (`896×896`, 355 tok)** | 714.59 ms | **552.94 ms** | **1.29&times; faster** |
+| **Overall GPU Active %** | 82.7% | **96.3%** | **+13.6 pts** |
+| **Decode GPU Idle Bubbles** | 120.23 ms (21.2%) | **17.39 ms (4.1%)** | **6.9&times; smaller** |
+| **FlashDecoding Split Kernel** (1955 calls) | 75.0 ms (38.0 &mu;s) | **53.43 ms (27.3 &mu;s)** | **1.40&times; faster** |
+| **GPU Argmax (`59,392` vocab)** (393 calls) | 26.0 ms (65.5 &mu;s) | **0.78 ms (2.0 &mu;s)** | **33.3&times; faster** |
+| **Vision Bias Add** (96 calls) | 20.4 ms | **12.05 ms** | **1.69&times; faster** |
+| **Vision QKV + RMSNorm + 2D RoPE** (24L) | 10.6 ms | **3.10 ms** | **3.42&times; faster** |
+
+### 3. Native Layer-16 MTP Draft Length Sweep (`K = 0..7`)
 
 | Mode | Decode Latency | Decode Throughput | Avg Tokens / Step | Draft Accept Rate | Total Page Time | Parity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pure BF16 (`K = 0`) | 1833.4 ms | 193.1 tok/s | 1.00 | — | 2146.2 ms | Baseline |
-| Pure BF16 + `MTP-3` | 776.8 ms | 455.7 tok/s | 3.59 | 86.2% | 1099.6 ms (1.95&times;) | **355/355 Bit-Exact** |
-| Pure BF16 + `MTP-6` | 751.6 ms | 471.0 tok/s | **5.22** | 70.3% | 1073.1 ms (**2.00&times;**) | **355/355 Bit-Exact** |
-| Full MXFP8 (`K = 0`) | 1187.4 ms | 299.0 tok/s | 1.00 | — | 1338.7 ms (1.60&times;) | 100% Text Match |
-| Full MXFP8 + `MTP-1` | 768.5 ms | 461.9 tok/s | 1.96 | **95.6%** | 919.0 ms (2.34&times;) | 100% Text Match |
-| Full MXFP8 + `MTP-2` | 646.1 ms | 549.4 tok/s | 2.82 | 90.9% | 797.0 ms (2.69&times;) | 100% Text Match |
-| **Full MXFP8 + `MTP-3`** | **580.8 ms** | **611.3 tok/s** | **3.60** | **86.5%** | **727.3 ms (2.95&times;)** | **100% Text Match** |
-| Full MXFP8 + `MTP-4` | 588.4 ms | 603.3 tok/s | 4.35 | 83.8% | 738.1 ms (2.91&times;) | 100% Text Match |
+| Pure BF16 (`K = 0`) | 1499.7 ms | 236.1 tok/s | 1.00 | — | 1792.4 ms | Baseline |
+| **Pure BF16 + `MTP-3`** | **645.6 ms** | **548.4 tok/s** | **3.62** | **87.4%** | **942.1 ms (1.90&times;)** | **355/355 Bit-Exact** |
+| Pure BF16 + `MTP-6` | 710.4 ms | 498.3 tok/s | **5.24** | 70.6% | 1009.7 ms (1.78&times;) | **355/355 Bit-Exact** |
+| Full MXFP8 (`K = 0`) | 906.6 ms | 390.5 tok/s | 1.00 | — | 1038.7 ms (1.73&times;) | 100% Text Match |
+| Full MXFP8 + `MTP-1` | 578.9 ms | 611.5 tok/s | 1.97 | **97.2%** | 712.7 ms (2.51&times;) | 100% Text Match |
+| Full MXFP8 + `MTP-2` | 469.5 ms | 754.0 tok/s | 2.88 | 93.9% | 602.5 ms (2.97&times;) | 100% Text Match |
+| **Full MXFP8 + `MTP-3`** | **426.9–436.4 ms** | **811.2–829.2 tok/s** | **3.60–3.62** | **86.5%** | **557.1–571.4 ms (3.22&times;)** | **100% Text Match** |
+| **Full MXFP8 + `MTP-4`** | **427.8 ms** | **827.5 tok/s** | **4.29** | **82.2%** | **562.9 ms (3.18&times;)** | **100% Text Match** |
 
-### 3. Vision Encoder Resolution Scaling (24L CogViT + PatchMerger)
+### 4. Vision Encoder Resolution Scaling (24L CogViT + PatchMerger)
 
 <p align="center">
   <img src="assets/vision_scaling.png" alt="24L CogViT Vision Encoder Resolution Scaling" width="90%"/>
@@ -91,11 +107,11 @@ Both engines run at **8-bit weight precision** on the same GPU and image (`Exact
 
 | Resolution | Patches &rarr; Vis Tokens | BF16 (`m16n8k16`) | Blackwell MXFP8 (`m16n8k32`) | Speedup | Peak Arena |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `448 × 448` | 1024 &rarr; 256 | 40.04 ms (23.6 TF/s) | **21.36 ms (44.2 TF/s)** | **1.87&times;** | 30.0 MB |
-| `672 × 672` | 2304 &rarr; 576 | 104.34 ms (23.1 TF/s) | **60.36 ms (40.0 TF/s)** | **1.73&times;** | 67.5 MB |
-| `896 × 896` | 4096 &rarr; 1024 | 217.12 ms (23.1 TF/s) | **131.61 ms (38.1 TF/s)** | **1.65&times;** | 120.0 MB |
-| `1120 × 896` (A4) | 5120 &rarr; 1280 | 298.94 ms (22.7 TF/s) | **184.24 ms (36.8 TF/s)** | **1.62&times;** | 150.0 MB |
-| `1344 × 1008` (HD) | 6912 &rarr; 1728 | 477.29 ms (21.7 TF/s) | **286.84 ms (36.2 TF/s)** | **1.66&times;** | 202.6 MB |
+| `448 × 448` | 1024 &rarr; 256 | 34.32 ms (27.5 TF/s) | **16.76 ms (56.3 TF/s)** | **2.05&times;** | 30.0 MB |
+| `672 × 672` | 2304 &rarr; 576 | 89.13 ms (27.1 TF/s) | **49.73 ms (48.6 TF/s)** | **1.79&times;** | 67.5 MB |
+| `896 × 896` | 4096 &rarr; 1024 | 189.22 ms (26.5 TF/s) | **117.91 ms (42.5 TF/s)** *(steady `109.5 ms`)* | **1.60&times;** | 120.0 MB |
+| `1120 × 896` (A4) | 5120 &rarr; 1280 | 258.89 ms (26.2 TF/s) | **165.97 ms (40.9 TF/s)** | **1.56&times;** | 150.0 MB |
+| `1344 × 1008` (HD) | 6912 &rarr; 1728 | 420.31 ms (24.7 TF/s) | **264.84 ms (39.2 TF/s)** | **1.59&times;** | 202.6 MB |
 
 ---
 

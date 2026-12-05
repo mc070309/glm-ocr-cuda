@@ -90,6 +90,97 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
 //      rotary = [py * inv_freq[0..15], px * inv_freq[0..15]] (32 dims)
 //      emb    = cat(rotary, rotary) -> split-half pair (i, i + 32)
 // =============================================================================
+// Zero-SMEM register-only fast path for Vision QKV Norm + 2D Axial Split-Half RoPE (d=64, 4 warps/block)
+template <bool kFp8Out>
+__global__ void vision_qkv_rope_d64_kernel(
+    const bf16*    __restrict__ qkv,
+    const bf16*    __restrict__ q_norm,
+    const bf16*    __restrict__ k_norm,
+    const int32_t* __restrict__ pos_y,
+    const int32_t* __restrict__ pos_x,
+    bf16*          __restrict__ q_bf16,
+    bf16*          __restrict__ k_bf16,
+    bf16*          __restrict__ v_bf16,
+    fp8_e4m3*      __restrict__ q_fp8,
+    fp8_e4m3*      __restrict__ k_fp8,
+    fp8_e4m3*      __restrict__ v_fp8,
+    float*         __restrict__ q_scale,
+    float*         __restrict__ k_scale,
+    float*         __restrict__ v_scale,
+    int32_t                     num_tokens,
+    int32_t                     num_heads,
+    float                       freq_step,
+    float                       eps) {
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31; // owns pair (lane, lane + 32)!
+    const int tok  = blockIdx.x * 4 + wid;
+    const int gh   = blockIdx.y;
+    if (tok >= num_tokens) return;
+
+    const int kind = gh / num_heads; // 0=Q, 1=K, 2=V
+    const int h    = gh - kind * num_heads;
+    const bf16* src = qkv + (static_cast<int64_t>(tok) * (3 * num_heads) + gh) * 64;
+    const int64_t head_idx = static_cast<int64_t>(tok) * num_heads + h;
+
+    float x0 = __bfloat162float(__ldg(src + lane));
+    float x1 = __bfloat162float(__ldg(src + lane + 32));
+
+    if (kind == 2) {
+        if constexpr (!kFp8Out) {
+            bf16* dst = v_bf16 + head_idx * 64;
+            dst[lane]      = __float2bfloat16_rn(x0);
+            dst[lane + 32] = __float2bfloat16_rn(x1);
+        } else {
+            const float lmax  = fmaxf(fabsf(x0), fabsf(x1));
+            const float scale = fmaxf(warp_max(lmax) / 448.0f, 1e-12f);
+            const float inv_s = 1.0f / scale;
+            if (lane == 0) v_scale[head_idx] = scale;
+            fp8_e4m3* dst = v_fp8 + head_idx * 64;
+            dst[lane]      = fp8_e4m3(fminf(fmaxf(x0 * inv_s, -448.0f), 448.0f));
+            dst[lane + 32] = fp8_e4m3(fminf(fmaxf(x1 * inv_s, -448.0f), 448.0f));
+        }
+        return;
+    }
+
+    // Q or K: RMSNorm in registers (ZERO SMEM!)
+    const float sq = warp_sum(x0 * x0 + x1 * x1);
+    const float rs = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    const bf16* wn = (kind == 0) ? q_norm : k_norm;
+    x0 *= rs;
+    x1 *= rs;
+    if (wn != nullptr) {
+        x0 *= __bfloat162float(__ldg(wn + lane));
+        x1 *= __bfloat162float(__ldg(wn + lane + 32));
+    }
+
+    // 2D Axial Split-Half RoPE in registers!
+    const bool is_y = (lane < 16);
+    const int  k    = is_y ? lane : (lane - 16);
+    const float pos = static_cast<float>(is_y ? pos_y[tok] : pos_x[tok]);
+    const float inv_freq = __expf(static_cast<float>(k) * freq_step);
+    float s, c;
+    __sincosf(pos * inv_freq, &s, &c);
+    const float r0 = x0 * c - x1 * s;
+    const float r1 = x1 * c + x0 * s;
+
+    if constexpr (!kFp8Out) {
+        bf16* dst = ((kind == 0) ? q_bf16 : k_bf16) + head_idx * 64;
+        dst[lane]      = __float2bfloat16_rn(r0);
+        dst[lane + 32] = __float2bfloat16_rn(r1);
+    } else {
+        const float scale = fmaxf(warp_max(fmaxf(fabsf(r0), fabsf(r1))) / 448.0f, 1e-12f);
+        const float inv_s = 1.0f / scale;
+        if (lane == 0) {
+            if (kind == 0) q_scale[head_idx] = scale;
+            else           k_scale[head_idx] = scale;
+        }
+        fp8_e4m3* dst = ((kind == 0) ? q_fp8 : k_fp8) + head_idx * 64;
+        dst[lane]      = fp8_e4m3(fminf(fmaxf(r0 * inv_s, -448.0f), 448.0f));
+        dst[lane + 32] = fp8_e4m3(fminf(fmaxf(r1 * inv_s, -448.0f), 448.0f));
+    }
+}
+
 template <bool kFp8Out>
 __global__ void vision_qkv_rope_kernel(
     const bf16*    __restrict__ qkv,
@@ -767,7 +858,8 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
     bf16*          __restrict__ q_out,
     bf16*          __restrict__ k_cache,
     bf16*          __restrict__ v_cache,
-    int32_t                     kv_offset,
+    int32_t                     kv_offset_imm,
+    const int32_t* __restrict__ dev_kv_offset,
     int32_t                     num_heads,
     int32_t                     num_kv_heads,
     int32_t                     head_dim,
@@ -775,6 +867,7 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
     int32_t                     sec01,
     float                       freq_step) {
 
+    const int32_t kv_offset = (dev_kv_offset != nullptr) ? *dev_kv_offset : kv_offset_imm;
     const int tok  = blockIdx.x;
     const int gh   = blockIdx.y; // 0 .. Hq + 2*Hkv - 1
     const int lane = threadIdx.x;
@@ -782,10 +875,14 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
     const bf16* src = qkv + (static_cast<int64_t>(tok) * total_h + gh) * head_dim;
 
     if (gh >= num_heads + num_kv_heads) {
-        // V: direct copy to v_cache[kv_offset + tok, vh]
+        // V: direct vectorized copy to v_cache[kv_offset + tok, vh]
         const int vh = gh - num_heads - num_kv_heads;
         bf16* dst = v_cache + (static_cast<int64_t>(kv_offset + tok) * num_kv_heads + vh) * head_dim;
-        for (int i = lane; i < head_dim; i += 32) dst[i] = src[i];
+        if (head_dim == 128) {
+            *reinterpret_cast<uint2*>(dst + lane * 4) = *reinterpret_cast<const uint2*>(src + lane * 4);
+        } else {
+            for (int i = lane; i < head_dim; i += 32) dst[i] = src[i];
+        }
         return;
     }
 
@@ -812,10 +909,151 @@ __global__ void decoder_qkv_mrope_kvwrite_kernel(
 }
 
 // =============================================================================
-// 5. Split-KV FlashDecoding (for small M = 1..8 Decode & MTP Verify, d = 128!)
-//    Saturates all 26 SMs of RTX 5060 even at B=1, M=1!
+// 5. Register-Only Zero-SMEM Shared-KV GQA Split-KV FlashDecoding (d=128, GQA 2:1, M=1..8)
+//    - kMaxSplits = 32 -> 8 * 32 = 256 blocks (~10 blocks/SM on RTX 5060) for full GDDR7 saturation!
+//    - ZERO shared memory, ZERO __syncthreads()!
+//    - For M=1..4 (kWarps=1): 1 warp holds ALL 2*M queries in compact uint2 registers,
+//      reading each K/V token ONCE from GDDR7 and reusing it across all 2*M queries (8x reuse at M=4!).
+//    - Split into branchless bulk loop (t < kv_offset, 99.7% of tokens) + tiny causal tail.
+//    - 100% static CUDA Graph compatible via device-side `dev_kv_offset`!
 // =============================================================================
-constexpr int kMaxSplits = 8;
+constexpr int kMaxSplits = 32;
+
+template <int kM, int kWarps>
+__global__ void flash_decoding_shared_kv_gqa2_kernel(
+    const bf16*    __restrict__ q,             // [kM, 2*Hkv, 128]
+    const bf16*    __restrict__ k_cache,       // [max_seq, Hkv, 128]
+    const bf16*    __restrict__ v_cache,       // [max_seq, Hkv, 128]
+    float*         __restrict__ scratch,       // [kM, 2*Hkv, num_splits, 130]
+    int32_t                     kv_offset_imm,
+    const int32_t* __restrict__ dev_kv_offset,
+    int32_t                     num_kv_heads,
+    int32_t                     num_splits,
+    float                       attn_scale) {
+
+    static_assert(kWarps == 1 || kWarps == 2, "kWarps must be 1 or 2");
+    constexpr int kQPerWarp = (kWarps == 1) ? (2 * kM) : kM;
+
+    const int hkv  = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int wid  = (kWarps == 1) ? 0 : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int num_heads = num_kv_heads * 2;
+
+    const int32_t kv_offset = (dev_kv_offset != nullptr) ? *dev_kv_offset : kv_offset_imm;
+    const int32_t max_kv    = kv_offset + kM;
+    const int32_t chunk     = (max_kv + num_splits - 1) / num_splits;
+    const int32_t t0        = sp * chunk;
+    const int32_t t1        = min(max_kv, t0 + chunk);
+
+    if (t0 >= t1) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int u = 0; u < kQPerWarp; ++u) {
+                const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+                const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+                float* slot = scratch + ((static_cast<int64_t>(m_idx) * num_heads + hq) * num_splits + sp) * 130;
+                slot[0] = -1e30f;
+                slot[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    // Load this warp's queries into compact uint2 registers (exact BF16, zero SMEM!)
+    uint2 q_raw[kQPerWarp];
+    float o0[kQPerWarp], o1[kQPerWarp], o2[kQPerWarp], o3[kQPerWarp];
+    float m_run[kQPerWarp], l_run[kQPerWarp];
+
+    #pragma unroll
+    for (int u = 0; u < kQPerWarp; ++u) {
+        const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+        const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+        const bf16* q_ptr = q + (static_cast<int64_t>(m_idx) * num_heads + hq) * 128 + lane * 4;
+        q_raw[u] = __ldg(reinterpret_cast<const uint2*>(q_ptr));
+        o0[u] = o1[u] = o2[u] = o3[u] = 0.0f;
+        m_run[u] = -1e30f;
+        l_run[u] = 0.0f;
+    }
+
+    const int64_t kv_stride = static_cast<int64_t>(num_kv_heads) * 128;
+    const int64_t head_off  = static_cast<int64_t>(hkv) * 128 + lane * 4;
+
+    // 1. Fast branchless bulk loop: t in [t0, min(t1, kv_offset)) — ALL queries are causally valid!
+    const int32_t t_bulk_end = min(t1, kv_offset);
+    for (int32_t t = t0; t < t_bulk_end; ++t) {
+        const int64_t kv_off = static_cast<int64_t>(t) * kv_stride + head_off;
+        const uint2 rk = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off));
+        const uint2 rv = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off));
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&rk);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const float2 k01 = __bfloat1622float2(kp[0]), k23 = __bfloat1622float2(kp[1]);
+        const float2 v01 = __bfloat1622float2(vp[0]), v23 = __bfloat1622float2(vp[1]);
+
+        #pragma unroll
+        for (int u = 0; u < kQPerWarp; ++u) {
+            const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q_raw[u]);
+            const float2 q01 = __bfloat1622float2(qp[0]);
+            const float2 q23 = __bfloat1622float2(qp[1]);
+            const float dot = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, q23.y * k23.y)));
+            const float score = warp_sum(dot) * attn_scale;
+            const float m_new = fmaxf(m_run[u], score);
+            const float alpha = __expf(m_run[u] - m_new);
+            const float p     = __expf(score - m_new);
+            l_run[u] = l_run[u] * alpha + p;
+            o0[u] = fmaf(o0[u], alpha, p * v01.x);
+            o1[u] = fmaf(o1[u], alpha, p * v01.y);
+            o2[u] = fmaf(o2[u], alpha, p * v23.x);
+            o3[u] = fmaf(o3[u], alpha, p * v23.y);
+            m_run[u] = m_new;
+        }
+    }
+
+    // 2. Tiny causal tail loop: t in [max(t0, kv_offset), t1) (at most kM tokens!)
+    for (int32_t t = max(t0, kv_offset); t < t1; ++t) {
+        const int64_t kv_off = static_cast<int64_t>(t) * kv_stride + head_off;
+        const uint2 rk = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off));
+        const uint2 rv = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off));
+        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&rk);
+        const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const float2 k01 = __bfloat1622float2(kp[0]), k23 = __bfloat1622float2(kp[1]);
+        const float2 v01 = __bfloat1622float2(vp[0]), v23 = __bfloat1622float2(vp[1]);
+
+        #pragma unroll
+        for (int u = 0; u < kQPerWarp; ++u) {
+            const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+            if (t <= kv_offset + m_idx) {
+                const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q_raw[u]);
+                const float2 q01 = __bfloat1622float2(qp[0]);
+                const float2 q23 = __bfloat1622float2(qp[1]);
+                const float dot = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, q23.y * k23.y)));
+                const float score = warp_sum(dot) * attn_scale;
+                const float m_new = fmaxf(m_run[u], score);
+                const float alpha = __expf(m_run[u] - m_new);
+                const float p     = __expf(score - m_new);
+                l_run[u] = l_run[u] * alpha + p;
+                o0[u] = fmaf(o0[u], alpha, p * v01.x);
+                o1[u] = fmaf(o1[u], alpha, p * v01.y);
+                o2[u] = fmaf(o2[u], alpha, p * v23.x);
+                o3[u] = fmaf(o3[u], alpha, p * v23.y);
+                m_run[u] = m_new;
+            }
+        }
+    }
+
+    // Store per-split partial softmax state for merge kernel
+    #pragma unroll
+    for (int u = 0; u < kQPerWarp; ++u) {
+        const int m_idx = (kWarps == 1) ? (u >> 1) : u;
+        const int hq    = (kWarps == 1) ? (hkv * 2 + (u & 1)) : (hkv * 2 + wid);
+        float* slot = scratch + ((static_cast<int64_t>(m_idx) * num_heads + hq) * num_splits + sp) * 130;
+        if (lane == 0) { slot[0] = m_run[u]; slot[1] = l_run[u]; }
+        slot[2 + lane * 4 + 0] = o0[u];
+        slot[2 + lane * 4 + 1] = o1[u];
+        slot[2 + lane * 4 + 2] = o2[u];
+        slot[2 + lane * 4 + 3] = o3[u];
+    }
+}
 
 __global__ void flash_decoding_split_kernel(
     const bf16* __restrict__ q,
@@ -934,11 +1172,19 @@ void launch_vision_qkv_rope_bf16(
     int32_t num_tokens, int32_t num_heads, int32_t head_dim, float rope_theta, float eps, cudaStream_t stream) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim / 2);
-    dim3 grid(num_tokens, 3 * num_heads);
-    vision_qkv_rope_kernel<false><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
-        qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        num_heads, head_dim, freq_step, eps);
+    if (head_dim == 64) {
+        dim3 grid((num_tokens + 3) / 4, 3 * num_heads);
+        vision_qkv_rope_d64_kernel<false><<<grid, 128, 0, stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            num_tokens, num_heads, freq_step, eps);
+    } else {
+        dim3 grid(num_tokens, 3 * num_heads);
+        vision_qkv_rope_kernel<false><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, q_out, k_out, v_out,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            num_heads, head_dim, freq_step, eps);
+    }
     GLMOCR_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -950,11 +1196,19 @@ void launch_vision_qkv_rope_fp8(
     int32_t num_tokens, int32_t num_heads, int32_t head_dim, float rope_theta, float eps, cudaStream_t stream) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim / 2);
-    dim3 grid(num_tokens, 3 * num_heads);
-    vision_qkv_rope_kernel<true><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
-        qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
-        q_out, k_out, v_out, q_scale, k_scale, v_scale,
-        num_heads, head_dim, freq_step, eps);
+    if (head_dim == 64) {
+        dim3 grid((num_tokens + 3) / 4, 3 * num_heads);
+        vision_qkv_rope_d64_kernel<true><<<grid, 128, 0, stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
+            q_out, k_out, v_out, q_scale, k_scale, v_scale,
+            num_tokens, num_heads, freq_step, eps);
+    } else {
+        dim3 grid(num_tokens, 3 * num_heads);
+        vision_qkv_rope_kernel<true><<<grid, 32, static_cast<size_t>(head_dim) * sizeof(float), stream>>>(
+            qkv, q_norm, k_norm, pos_y, pos_x, nullptr, nullptr, nullptr,
+            q_out, k_out, v_out, q_scale, k_scale, v_scale,
+            num_heads, head_dim, freq_step, eps);
+    }
     GLMOCR_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -991,29 +1245,46 @@ void launch_decoder_qkv_mrope_kvwrite(
     const bf16* qkv, const int32_t* pos_t, const int32_t* pos_h, const int32_t* pos_w,
     bf16* q_out, bf16* k_cache, bf16* v_cache,
     int32_t num_tokens, int32_t kv_offset, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim,
-    int32_t sec0, int32_t sec1, float rope_theta, cudaStream_t stream) {
+    int32_t sec0, int32_t sec1, float rope_theta, cudaStream_t stream, const int32_t* dev_kv_offset) {
     if (num_tokens <= 0) return;
     const float freq_step = -2.0f * std::log(rope_theta) / static_cast<float>(head_dim);
     dim3 grid(num_tokens, num_heads + 2 * num_kv_heads);
     decoder_qkv_mrope_kvwrite_kernel<<<grid, 32, 0, stream>>>(
         qkv, pos_t, pos_h, pos_w, q_out, k_cache, v_cache,
-        kv_offset, num_heads, num_kv_heads, head_dim, sec0, sec0 + sec1, freq_step);
+        kv_offset, dev_kv_offset, num_heads, num_kv_heads, head_dim, sec0, sec0 + sec1, freq_step);
     GLMOCR_CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_decoder_causal_gqa_bf16(
     const bf16* q, const bf16* k_cache, const bf16* v_cache, bf16* out, float* split_scratch,
     int32_t M, int32_t kv_offset, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim,
-    float attn_scale, cudaStream_t stream) {
+    float attn_scale, cudaStream_t stream, const int32_t* dev_kv_offset) {
     if (M <= 0) return;
     if (head_dim != 128) throw std::invalid_argument("launch_decoder_causal_gqa_bf16 expects head_dim == 128");
 
-    const int32_t total_kv = kv_offset + M;
-    if (M <= 8 && total_kv >= 64 && split_scratch != nullptr) {
-        const int32_t num_splits = std::min(kMaxSplits, std::max(1, total_kv / 64));
-        dim3 g1(M, num_heads, num_splits);
-        flash_decoding_split_kernel<<<g1, 32, 0, stream>>>(
-            q, k_cache, v_cache, split_scratch, M, kv_offset, num_heads, num_kv_heads, num_splits, attn_scale);
+    const bool use_split = (M <= 8) && (split_scratch != nullptr) &&
+                           (dev_kv_offset != nullptr || (kv_offset + M) >= 64);
+    if (use_split) {
+        const int32_t num_splits = (dev_kv_offset != nullptr)
+            ? kMaxSplits
+            : std::min(kMaxSplits, std::max(1, (kv_offset + M) / 64));
+
+        if (num_heads == 2 * num_kv_heads) {
+            // Fast Register-Only Zero-SMEM GQA 2:1 FlashDecoding (reads GDDR7 KV ONCE across all 2*M queries!)
+            dim3 g1(num_kv_heads, num_splits);
+            if      (M == 1) flash_decoding_shared_kv_gqa2_kernel<1, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 2) flash_decoding_shared_kv_gqa2_kernel<2, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 3) flash_decoding_shared_kv_gqa2_kernel<3, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 4) flash_decoding_shared_kv_gqa2_kernel<4, 1><<<g1, 32, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 5) flash_decoding_shared_kv_gqa2_kernel<5, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 6) flash_decoding_shared_kv_gqa2_kernel<6, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else if (M == 7) flash_decoding_shared_kv_gqa2_kernel<7, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+            else             flash_decoding_shared_kv_gqa2_kernel<8, 2><<<g1, 64, 0, stream>>>(q, k_cache, v_cache, split_scratch, kv_offset, dev_kv_offset, num_kv_heads, num_splits, attn_scale);
+        } else {
+            dim3 g1(M, num_heads, num_splits);
+            flash_decoding_split_kernel<<<g1, 32, 0, stream>>>(
+                q, k_cache, v_cache, split_scratch, M, kv_offset, num_heads, num_kv_heads, num_splits, attn_scale);
+        }
         dim3 g2(M, num_heads);
         flash_decoding_merge_kernel<<<g2, 32, 0, stream>>>(split_scratch, out, num_heads, num_splits);
     } else {

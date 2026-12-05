@@ -73,6 +73,7 @@ void launch_vision_attn_fp8_mxfp8_out(
 
 // Decoder: split fused QKV [M, (Hq + 2*Hkv)*128], apply Interleaved M-RoPE [16,24,24] to Q & K,
 // and scatter K/V directly into KV Cache [max_seq, Hkv, 128] at [kv_offset .. kv_offset + M).
+// If dev_kv_offset != nullptr, reads kv_offset dynamically on GPU (100% static CUDA Graph safe!).
 void launch_decoder_qkv_mrope_kvwrite(
     const bf16*    qkv,
     const int32_t* pos_t,      // [M]
@@ -82,31 +83,34 @@ void launch_decoder_qkv_mrope_kvwrite(
     bf16*          k_cache,    // [max_seq, Hkv, 128]
     bf16*          v_cache,    // [max_seq, Hkv, 128]
     int32_t        num_tokens, // M
-    int32_t        kv_offset,  // past_len
+    int32_t        kv_offset,  // past_len (ignored if dev_kv_offset != nullptr)
     int32_t        num_heads,
     int32_t        num_kv_heads,
     int32_t        head_dim,
     int32_t        sec0,
     int32_t        sec1,
     float          rope_theta,
-    cudaStream_t   stream);
+    cudaStream_t   stream,
+    const int32_t* dev_kv_offset = nullptr);
 
 // Decoder Causal GQA Attention (d=128, supports Prefill M>=1, Decode M=1, and MTP Verify M=2..8!):
 // Q: [M, Hq, 128], K/V cache: [kv_len, Hkv, 128], causal rule: key_pos <= kv_offset + q_idx.
-// Uses Split-KV FlashDecoding for small M (1..8) and tiled FlashAttention for Prefill!
+// Uses Shared-KV GQA Split-KV FlashDecoding for small M (1..8) and tiled FlashAttention for Prefill!
+// If dev_kv_offset != nullptr, reads kv_offset dynamically on GPU (100% static CUDA Graph safe!).
 void launch_decoder_causal_gqa_bf16(
-    const bf16*  q,
-    const bf16*  k_cache,
-    const bf16*  v_cache,
-    bf16*        out,          // [M, Hq, 128]
-    float*       split_scratch,// scratch for Split-KV FlashDecoding (at least M * Hq * 16 * (128 + 2) floats)
-    int32_t      M,
-    int32_t      kv_offset,    // past_len (total kv_len = kv_offset + M)
-    int32_t      num_heads,
-    int32_t      num_kv_heads,
-    int32_t      head_dim,
-    float        attn_scale,
-    cudaStream_t stream);
+    const bf16*    q,
+    const bf16*    k_cache,
+    const bf16*    v_cache,
+    bf16*          out,          // [M, Hq, 128]
+    float*         split_scratch,// scratch for Split-KV FlashDecoding (at least M * Hq * 16 * (128 + 2) floats)
+    int32_t        M,
+    int32_t        kv_offset,    // past_len (ignored if dev_kv_offset != nullptr)
+    int32_t        num_heads,
+    int32_t        num_kv_heads,
+    int32_t        head_dim,
+    float          attn_scale,
+    cudaStream_t   stream,
+    const int32_t* dev_kv_offset = nullptr);
 
 // Decoder Prefill Causal GQA Attention (d=128): Blackwell m16n8k32.e4m3 FP8 -> DIRECT MXFP8 output!
 // Quantizes Q/K/V on the fly (only used for Prefill M >= 32 where Tensor Core compute dominates).

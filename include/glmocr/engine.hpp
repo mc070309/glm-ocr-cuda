@@ -79,13 +79,28 @@ public:
     size_t arena_peak_bytes() const noexcept { return arena_.peak_bytes(); }
 
 private:
+    cudaGraphExec_t get_or_capture_decode_m1(bool use_mxfp8);
+    cudaGraphExec_t get_or_capture_mtp_step(bool use_mxfp8, int32_t K);
+    cudaGraphExec_t get_or_capture_mtp_sync(bool use_mxfp8, int32_t n_acc);
+
     const GlmOcrWeights& weights_;
     GemmEngine           gemm_;
     VisionEncoder        vision_;
     TextDecoder          decoder_;
     KvCache              kv_;
     GpuArena             arena_;
+    GpuArena             decode_scratch_;
     cudaStream_t         stream_ = nullptr;
+
+    // Persistent fixed-address decode I/O + pinned host staging for Zero-Recapture CUDA Graphs
+    // int32 layout [32]: [0..7]=pos, [8..15]=kv_off, [16]=tok0, [17..23]=draft[0..6], [24..31]=pred[0..7]
+    int32_t*             dev_dec_i32_  = nullptr;
+    int32_t*             h_dec_i32_    = nullptr;
+    bf16*                dev_dec_bf16_ = nullptr; // [27 * text_hidden]
+
+    cudaGraphExec_t      graph_decode_m1_[2]   = {};
+    cudaGraphExec_t      graph_mtp_step_[2][8] = {};
+    cudaGraphExec_t      graph_mtp_sync_[2][8] = {};
 };
 
 } // namespace glmocr

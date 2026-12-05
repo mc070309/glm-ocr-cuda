@@ -59,9 +59,9 @@ def make_hero_benchmark() -> None:
         "llama.cpp Q8_0\n(FA + CUDA Graph)",
         "glm-ocr-cuda\nMXFP8 + MTP-3",
     ]
-    vis_ms = np.array([215.2, 379.0, 133.6])
-    pre_ms = np.array([97.7,  99.3,  21.3])
-    dec_ms = np.array([1833.4, 1056.1, 591.2])
+    vis_ms = np.array([190.3, 378.0, 109.5])
+    pre_ms = np.array([102.4,  96.8,  20.7])
+    dec_ms = np.array([1499.7, 1017.8, 426.9])
     totals = vis_ms + pre_ms + dec_ms
 
     y = np.arange(len(labels))
@@ -69,20 +69,20 @@ def make_hero_benchmark() -> None:
 
     ax1.barh(y, vis_ms, height=bar_h, color=C_CYAN,   label="Vision 24L CogViT")
     ax1.barh(y, pre_ms, left=vis_ms, height=bar_h, color=C_PURPLE, label="Prefill (L=1036)")
-    ax1.barh(y, dec_ms, left=vis_ms + pre_ms, height=bar_h, color=C_TEAL, label="Decode (354-356 tok)")
+    ax1.barh(y, dec_ms, left=vis_ms + pre_ms, height=bar_h, color=C_TEAL, label="Decode (354-355 tok)")
 
     for i, tot in enumerate(totals):
         if i == 2:
-            ax1.text(tot + 40, y[i], f"{tot:.0f} ms\n2.06x vs llama.cpp  |  2.88x vs BF16",
+            ax1.text(tot + 35, y[i], f"{tot:.0f} ms\n2.68x vs llama.cpp  |  3.22x vs BF16",
                      va="center", ha="left", fontsize=9.6, fontweight="bold", color=C_TEAL)
         else:
-            ax1.text(tot + 40, y[i], f"{tot:.0f} ms",
+            ax1.text(tot + 35, y[i], f"{tot:.0f} ms",
                      va="center", ha="left", fontsize=9.8, color=TEXT)
 
     ax1.set_yticks(y)
     ax1.set_yticklabels(labels, fontsize=10, fontweight="bold")
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 2650)
+    ax1.set_xlim(0, 2250)
     ax1.set_xlabel("Total Inference Latency (ms) — lower is better", fontsize=10, labelpad=8)
     ax1.set_title("End-to-End OCR Latency (896x896 Doc, RTX 5060 sm_120)", fontsize=11.5, fontweight="bold", pad=12)
     ax1.grid(axis="x", linestyle="--", alpha=0.6)
@@ -93,37 +93,37 @@ def make_hero_benchmark() -> None:
                frameon=True, facecolor=BG, edgecolor=BORDER, fontsize=8.8)
 
     # ---- Right Panel: Native Layer-16 MTP K Sweep ----
-    k_mx  = np.array([0, 1, 2, 3, 4, 5, 6, 7])
-    tps_mx = np.array([299.0, 461.9, 549.4, 611.3, 603.3, 588.0, 572.7, 531.1])
+    k_mx   = np.array([0, 1, 2, 3, 4, 5, 6, 7])
+    tps_mx = np.array([390.5, 611.5, 754.0, 811.2, 827.5, 770.5, 732.4, 657.4])
 
-    k_bf  = np.array([0, 2, 3, 5, 6])
-    tps_bf = np.array([193.1, 403.7, 455.7, 454.7, 471.0])
+    k_bf   = np.array([0, 2, 3, 5, 6])
+    tps_bf = np.array([236.1, 492.4, 548.4, 498.8, 498.3])
 
     ax2.plot(k_mx, tps_mx, marker="o", linewidth=2.6, markersize=7.5, color=C_TEAL,
-             label="glm-ocr-cuda Full MXFP8 + MTP-K")
+             label="glm-ocr-cuda Full MXFP8 + MTP-K (CUDA Graph)")
     ax2.plot(k_bf, tps_bf, marker="s", linewidth=2.2, markersize=6.5, color=C_CYAN,
              label="glm-ocr-cuda Pure BF16 + MTP-K (Bit-Exact)")
-    ax2.axhline(335.2, color=C_AMBER, linestyle="--", linewidth=2.0,
-                label="llama.cpp Q8_0 + FA + CUDA Graph (335.2 tok/s)")
+    ax2.axhline(347.8, color=C_AMBER, linestyle="--", linewidth=2.0,
+                label="llama.cpp Q8_0 + FA + CUDA Graph (347.8 tok/s)")
 
     # Highlight sweet spots
-    ax2.scatter([3], [611.3], s=140, color=C_TEAL, zorder=5, edgecolors="#FFFFFF", linewidths=1.5)
-    ax2.annotate("Sweet Spot K=3\n611.3 tok/s (3.60 tok/step)\nPeak 641.2 tok/s",
-                 xy=(3, 611.3), xytext=(3.65, 645),
-                 fontsize=9.2, fontweight="bold", color=C_TEAL,
+    ax2.scatter([4], [827.5], s=140, color=C_TEAL, zorder=5, edgecolors="#FFFFFF", linewidths=1.5)
+    ax2.annotate("Peak 829–836 tok/s (K=3..4)\n96.3% GPU Active | 3.6–4.3 tok/step",
+                 xy=(4, 827.5), xytext=(2.8, 875),
+                 fontsize=9.0, fontweight="bold", color=C_TEAL,
                  arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.4),
                  bbox=dict(boxstyle="round,pad=0.35", facecolor=BG, edgecolor=C_TEAL, lw=1.0))
 
-    ax2.scatter([6], [471.0], s=110, color=C_CYAN, zorder=5, edgecolors="#FFFFFF", linewidths=1.3)
-    ax2.annotate("BF16 Sweet Spot K=6\n471.0 tok/s (5.22 tok/step)",
-                 xy=(6, 471.0), xytext=(4.3, 390),
+    ax2.scatter([3], [548.4], s=110, color=C_CYAN, zorder=5, edgecolors="#FFFFFF", linewidths=1.3)
+    ax2.annotate("BF16 Graph Sweet Spot K=3\n548.4 tok/s (355/355 Bit-Exact)",
+                 xy=(3, 548.4), xytext=(3.35, 610),
                  fontsize=8.8, fontweight="bold", color=C_CYAN,
                  arrowprops=dict(arrowstyle="->", color=C_CYAN, lw=1.2),
                  bbox=dict(boxstyle="round,pad=0.3", facecolor=BG, edgecolor=C_CYAN, lw=0.9))
 
     ax2.set_xticks(range(0, 8))
     ax2.set_xticklabels([f"K={k}" for k in range(0, 8)])
-    ax2.set_ylim(140, 735)
+    ax2.set_ylim(180, 980)
     ax2.set_xlabel("Native Layer-16 MTP Draft Length K (0 = No MTP)", fontsize=10, labelpad=8)
     ax2.set_ylabel("Decode Throughput (tokens / sec) — higher is better", fontsize=10)
     ax2.set_title("Native Layer-16 MTP Speculative Scaling (RTX 5060 sm_120)", fontsize=11.5, fontweight="bold", pad=12)
@@ -153,8 +153,8 @@ def make_vision_scaling() -> None:
         "1120x896\n(1280 vis, A4)",
         "1344x1008\n(1728 vis, HD)",
     ]
-    bf16_ms = np.array([40.04, 104.34, 217.12, 298.94, 477.29])
-    mx_ms   = np.array([21.36,  60.36, 131.61, 184.24, 286.84])
+    bf16_ms = np.array([34.32,  89.13, 189.22, 258.89, 420.31])
+    mx_ms   = np.array([16.76,  49.73, 117.91, 165.97, 264.84])
     speedup = bf16_ms / mx_ms
 
     x = np.arange(len(res_labels))
@@ -171,7 +171,7 @@ def make_vision_scaling() -> None:
 
     ax.set_xticks(x)
     ax.set_xticklabels(res_labels, fontsize=9.5, fontweight="bold")
-    ax.set_ylim(0, 565)
+    ax.set_ylim(0, 505)
     ax.set_ylabel("Vision Encoder Latency (ms) — lower is better", fontsize=10)
     ax.set_title("24-Layer CogViT + PatchMerger Scaling Across Document Resolutions (RTX 5060 sm_120)",
                  fontsize=11.8, fontweight="bold", pad=12)
@@ -204,7 +204,7 @@ def make_ocr_demo() -> None:
     # Top title bar
     draw.text((28, 16), "Real Document OCR Verification — glm-ocr-cuda (MXFP8 + Native Layer-16 MTP-3)",
               fill=(255, 255, 255), font=f_hdr)
-    draw.text((28, 46), "RTX 5060 Laptop (sm_120)  |  1.19 GB Weights VRAM  |  746 ms GPU / 753 ms Python E2E  |  100% Exact Match vs BF16 & llama.cpp",
+    draw.text((28, 46), "RTX 5060 Laptop (sm_120)  |  1.19 GB Weights VRAM  |  557 ms GPU / 562 ms Python E2E  |  100% Exact Match vs BF16 & llama.cpp",
               fill=(57, 211, 83), font=f_sub)
 
     # Left card: Input document
@@ -214,7 +214,7 @@ def make_ocr_demo() -> None:
 
     # Right card: Recognized output
     draw.rounded_rectangle([580, 78, 1116, 602], radius=10, fill=(22, 27, 34), outline=(46, 160, 67), width=2)
-    draw.text((596, 86), "glm-ocr-cuda Output (356 tokens, 600.5 tok/s, 0 errors)", fill=(57, 211, 83), font=f_sub)
+    draw.text((596, 86), "glm-ocr-cuda Output (355 tokens, 829.2 tok/s, 0 errors)", fill=(57, 211, 83), font=f_sub)
     draw.line([(592, 112), (1104, 112)], fill=(48, 54, 61), width=1)
 
     output_lines = [

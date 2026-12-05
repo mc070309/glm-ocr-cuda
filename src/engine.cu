@@ -25,12 +25,137 @@ GlmOcrEngine::GlmOcrEngine(
       vision_(weights, gemm_),
       decoder_(weights, gemm_),
       kv_(weights.cfg, max_seq_len, weights.has_mtp),
-      arena_(arena_bytes) {
+      arena_(arena_bytes),
+      decode_scratch_(16ULL * 1024 * 1024) {
     GLMOCR_CUDA_CHECK(cudaStreamCreate(&stream_));
+    GLMOCR_CUDA_CHECK(cudaMalloc(&dev_dec_i32_, 32 * sizeof(int32_t)));
+    GLMOCR_CUDA_CHECK(cudaMallocHost(&h_dec_i32_, 32 * sizeof(int32_t)));
+    const size_t bf16_elems = 27ULL * static_cast<size_t>(weights.cfg.text_hidden);
+    GLMOCR_CUDA_CHECK(cudaMalloc(&dev_dec_bf16_, bf16_elems * sizeof(bf16)));
 }
 
 GlmOcrEngine::~GlmOcrEngine() {
-    if (stream_) cudaStreamDestroy(stream_);
+    for (int i = 0; i < 2; ++i) {
+        if (graph_decode_m1_[i]) cudaGraphExecDestroy(graph_decode_m1_[i]);
+        for (int k = 0; k < 8; ++k) {
+            if (graph_mtp_step_[i][k]) cudaGraphExecDestroy(graph_mtp_step_[i][k]);
+            if (graph_mtp_sync_[i][k]) cudaGraphExecDestroy(graph_mtp_sync_[i][k]);
+        }
+    }
+    if (dev_dec_bf16_) cudaFree(dev_dec_bf16_);
+    if (dev_dec_i32_)  cudaFree(dev_dec_i32_);
+    if (h_dec_i32_)    cudaFreeHost(h_dec_i32_);
+    if (stream_)       cudaStreamDestroy(stream_);
+}
+
+cudaGraphExec_t GlmOcrEngine::get_or_capture_decode_m1(bool use_mxfp8) {
+    const int idx = use_mxfp8 ? 1 : 0;
+    if (graph_decode_m1_[idx] != nullptr) return graph_decode_m1_[idx];
+
+    const int32_t D = weights_.cfg.text_hidden;
+    int32_t* dev_pos_v  = dev_dec_i32_ + 0;
+    int32_t* dev_kv_off = dev_dec_i32_ + 8;
+    int32_t* dev_toks_v = dev_dec_i32_ + 16;
+    int32_t* dev_pred   = dev_dec_i32_ + 24;
+    bf16*    dev_h_ver  = dev_dec_bf16_ + 1 * D;
+
+    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    decode_scratch_.reset();
+
+    cudaGraph_t graph = nullptr;
+    GLMOCR_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    decoder_.embed_tokens(dev_toks_v, dev_h_ver, 1, stream_);
+    decoder_.forward_main(
+        dev_h_ver, dev_pos_v, dev_pos_v, dev_pos_v, 1, 0,
+        kv_, decode_scratch_, stream_, use_mxfp8, 1, dev_pred, dev_kv_off);
+    GLMOCR_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+
+    cudaGraphExec_t exec = nullptr;
+    GLMOCR_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    GLMOCR_CUDA_CHECK(cudaGraphDestroy(graph));
+    graph_decode_m1_[idx] = exec;
+    return exec;
+}
+
+cudaGraphExec_t GlmOcrEngine::get_or_capture_mtp_step(bool use_mxfp8, int32_t K) {
+    const int idx = use_mxfp8 ? 1 : 0;
+    if (graph_mtp_step_[idx][K] != nullptr) return graph_mtp_step_[idx][K];
+
+    const int32_t D = weights_.cfg.text_hidden;
+    int32_t* dev_pos_v   = dev_dec_i32_ + 0;
+    int32_t* dev_kv_off  = dev_dec_i32_ + 8;
+    int32_t* dev_toks_v  = dev_dec_i32_ + 16;
+    int32_t* dev_pred    = dev_dec_i32_ + 24;
+    bf16*    dev_h_prev  = dev_dec_bf16_ + 0 * D;
+    bf16*    dev_h_ver   = dev_dec_bf16_ + 1 * D;
+    bf16*    dev_e_tmp   = dev_dec_bf16_ + 9 * D;
+    bf16*    dev_h_mtp_a = dev_dec_bf16_ + 17 * D;
+    bf16*    dev_h_mtp_b = dev_dec_bf16_ + 18 * D;
+
+    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    decode_scratch_.reset();
+
+    // Fused Mega-Graph: K sequential Layer-16 MTP drafts + 1 parallel (K+1) Main Verify pass
+    // ZERO intermediate CPU-GPU syncs; ~190 kernels launched in ONE cudaGraphLaunch!
+    cudaGraph_t graph = nullptr;
+    GLMOCR_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+
+    const bf16* h_in = dev_h_prev;
+    for (int32_t k = 0; k < K; ++k) {
+        bf16* h_out = (k % 2 == 0) ? dev_h_mtp_a : dev_h_mtp_b;
+        decoder_.embed_tokens(dev_toks_v + k, dev_e_tmp, 1, stream_);
+        decoder_.forward_mtp(
+            dev_e_tmp, h_in, dev_pos_v + k, dev_pos_v + k, dev_pos_v + k,
+            1, 0, kv_, decode_scratch_, stream_, use_mxfp8,
+            h_out, 1, dev_toks_v + k + 1, dev_kv_off + k);
+        h_in = h_out;
+    }
+
+    const int32_t M_ver = K + 1;
+    decoder_.embed_tokens(dev_toks_v, dev_h_ver, M_ver, stream_);
+    decoder_.forward_main(
+        dev_h_ver, dev_pos_v, dev_pos_v, dev_pos_v, M_ver, 0,
+        kv_, decode_scratch_, stream_, use_mxfp8, M_ver, dev_pred, dev_kv_off + 1);
+
+    GLMOCR_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+
+    cudaGraphExec_t exec = nullptr;
+    GLMOCR_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    GLMOCR_CUDA_CHECK(cudaGraphDestroy(graph));
+    graph_mtp_step_[idx][K] = exec;
+    return exec;
+}
+
+cudaGraphExec_t GlmOcrEngine::get_or_capture_mtp_sync(bool use_mxfp8, int32_t n_acc) {
+    const int idx = use_mxfp8 ? 1 : 0;
+    if (graph_mtp_sync_[idx][n_acc] != nullptr) return graph_mtp_sync_[idx][n_acc];
+
+    const int32_t D = weights_.cfg.text_hidden;
+    int32_t* dev_pos_v  = dev_dec_i32_ + 0;
+    int32_t* dev_kv_off = dev_dec_i32_ + 8;
+    int32_t* dev_toks_v = dev_dec_i32_ + 16;
+    bf16*    dev_h_ver  = dev_dec_bf16_ + 1 * D;
+    bf16*    dev_e_tmp  = dev_dec_bf16_ + 9 * D;
+    bf16*    dev_h_sync = dev_dec_bf16_ + 19 * D;
+
+    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    decode_scratch_.reset();
+
+    cudaGraph_t graph = nullptr;
+    GLMOCR_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    decoder_.embed_tokens(dev_toks_v + 1, dev_e_tmp, n_acc, stream_);
+    decoder_.forward_mtp(
+        dev_e_tmp, dev_h_ver,
+        dev_pos_v + 1, dev_pos_v + 1, dev_pos_v + 1,
+        n_acc, 0, kv_, decode_scratch_, stream_, use_mxfp8,
+        dev_h_sync, 0, nullptr, dev_kv_off + 1);
+    GLMOCR_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+
+    cudaGraphExec_t exec = nullptr;
+    GLMOCR_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    GLMOCR_CUDA_CHECK(cudaGraphDestroy(graph));
+    graph_mtp_sync_[idx][n_acc] = exec;
+    return exec;
 }
 
 GenerateResult GlmOcrEngine::generate_ocr(
@@ -82,6 +207,17 @@ GenerateResult GlmOcrEngine::generate_ocr(
 
     const int32_t D = cfg.text_hidden; // 1536
 
+    // Fixed persistent decode buffer views
+    int32_t* dev_pos_v   = dev_dec_i32_ + 0;
+    int32_t* dev_toks_v  = dev_dec_i32_ + 16;
+    int32_t* dev_pred    = dev_dec_i32_ + 24;
+    bf16*    dev_h_prev  = dev_dec_bf16_ + 0 * D;
+    bf16*    dev_h_ver   = dev_dec_bf16_ + 1 * D;
+    bf16*    dev_e_tmp   = dev_dec_bf16_ + 9 * D;
+    bf16*    dev_h_mtp_a = dev_dec_bf16_ + 17 * D;
+    bf16*    dev_h_mtp_b = dev_dec_bf16_ + 18 * D;
+    bf16*    dev_h_sync  = dev_dec_bf16_ + 19 * D;
+
     // =========================================================================
     // 1. Vision Encoder
     // =========================================================================
@@ -122,10 +258,7 @@ GenerateResult GlmOcrEngine::generate_ocr(
         h_pos_t[idx] = h_pos_h[idx] = h_pos_w[idx] = cur_pos++;
     }
 
-    // Persistent decode buffers (small!)
-    bf16*    dev_h_prev = arena_.alloc<bf16>(D);
-    int32_t* dev_pred   = arena_.alloc<int32_t>(8);
-    int32_t  first_tok  = 0;
+    int32_t first_tok = 0;
 
     // =========================================================================
     // 3. Main Decoder Prefill (+ 1-Layer MTP KV Prefill if MTP enabled)
@@ -161,7 +294,7 @@ GenerateResult GlmOcrEngine::generate_ocr(
             kv_, arena_, stream_, opts.use_mxfp8_decoder, 1, dev_pred);
 
         if (use_mtp) {
-            // Save main Layer-15 hidden state of the last prompt token (index L-1)
+            // Save main Layer-15 hidden state of the last prompt token (index L-1) into persistent dev_h_prev
             GLMOCR_CUDA_CHECK(cudaMemcpyAsync(
                 dev_h_prev, dev_h + static_cast<size_t>(L - 1) * D,
                 static_cast<size_t>(D) * sizeof(bf16),
@@ -179,8 +312,9 @@ GenerateResult GlmOcrEngine::generate_ocr(
         }
 
         GLMOCR_CUDA_CHECK(cudaEventRecord(ev_pre, stream_));
-        GLMOCR_CUDA_CHECK(cudaMemcpyAsync(&first_tok, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_dec_i32_ + 24, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        first_tok = h_dec_i32_[24];
     }
 
     res.generated_ids.push_back(first_tok);
@@ -188,28 +322,22 @@ GenerateResult GlmOcrEngine::generate_ocr(
     int32_t cur_tok = first_tok;
 
     // =========================================================================
-    // 4. Autoregressive Decode Loop (Standard Greedy OR Lossless MTP-K)
+    // 4. Autoregressive Decode Loop (Zero-Recapture CUDA Graphs!)
     // =========================================================================
     if (!cfg.is_eos(cur_tok) && static_cast<int32_t>(res.generated_ids.size()) < opts.max_new_tokens) {
         if (!use_mtp) {
-            // Standard M=1 Greedy Decode
-            int32_t* dev_tok1 = arena_.alloc<int32_t>(1);
-            int32_t* dev_pos1 = arena_.alloc<int32_t>(1);
-            bf16*    dev_h1   = arena_.alloc<bf16>(D);
-
+            // Standard M=1 Greedy Decode (Zero-Recapture CUDA Graph!)
+            cudaGraphExec_t exec_m1 = get_or_capture_decode_m1(opts.use_mxfp8_decoder);
             while (static_cast<int32_t>(res.generated_ids.size()) < opts.max_new_tokens) {
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_tok1, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos1, &cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-
-                decoder_.embed_tokens(dev_tok1, dev_h1, 1, stream_);
-                decoder_.forward_main(
-                    dev_h1, dev_pos1, dev_pos1, dev_pos1, 1, kv_len,
-                    kv_, arena_, stream_, opts.use_mxfp8_decoder, 1, dev_pred);
-
-                int32_t next_tok = 0;
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(&next_tok, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                h_dec_i32_[0]  = cur_pos;
+                h_dec_i32_[8]  = kv_len;
+                h_dec_i32_[16] = cur_tok;
+                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_dec_i32_, h_dec_i32_, 17 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                GLMOCR_CUDA_CHECK(cudaGraphLaunch(exec_m1, stream_));
+                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_dec_i32_ + 24, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
                 GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+                const int32_t next_tok = h_dec_i32_[24];
                 res.generated_ids.push_back(next_tok);
                 kv_len  += 1;
                 cur_pos += 1;
@@ -219,74 +347,87 @@ GenerateResult GlmOcrEngine::generate_ocr(
         } else {
             // Native Layer-16 MTP Self-Speculative Decoding (100% Mathematically Lossless Greedy!)
             constexpr int32_t kMaxVerify = 8;
-            int32_t* dev_toks_v  = arena_.alloc<int32_t>(kMaxVerify);
-            int32_t* dev_pos_v   = arena_.alloc<int32_t>(kMaxVerify);
-            bf16*    dev_h_ver   = arena_.alloc<bf16>(static_cast<size_t>(kMaxVerify) * D);
-            bf16*    dev_e_tmp   = arena_.alloc<bf16>(static_cast<size_t>(kMaxVerify) * D);
-            bf16*    dev_h_mtp_a = arena_.alloc<bf16>(D);
-            bf16*    dev_h_mtp_b = arena_.alloc<bf16>(D);
-            bf16*    dev_h_sync  = arena_.alloc<bf16>(static_cast<size_t>(kMaxVerify) * D);
-
-            int32_t h_draft[kMaxVerify];
-            int32_t h_vin[kMaxVerify];
-            int32_t h_vpos[kMaxVerify];
-            int32_t h_vpred[kMaxVerify];
+            int32_t h_draft_fallback[kMaxVerify];
+            int32_t h_vin_fallback[kMaxVerify];
+            int32_t h_vpos_fallback[kMaxVerify];
+            int32_t h_vpred_fallback[kMaxVerify];
 
             while (static_cast<int32_t>(res.generated_ids.size()) < opts.max_new_tokens) {
                 const int32_t rem = opts.max_new_tokens - static_cast<int32_t>(res.generated_ids.size());
-                // Need at least 1 token; can verify up to K drafts + 1 bonus
-                const int32_t K = std::min(opts.mtp_draft_k, std::max(0, rem - 1));
+                const int32_t K   = std::min(opts.mtp_draft_k, std::max(0, rem - 1));
 
                 if (K == 0) {
-                    // Only 1 final token left: run plain M=1 main step
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_toks_v, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos_v,  &cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                    decoder_.embed_tokens(dev_toks_v, dev_h_ver, 1, stream_);
-                    decoder_.forward_main(
-                        dev_h_ver, dev_pos_v, dev_pos_v, dev_pos_v, 1, kv_len,
-                        kv_, arena_, stream_, opts.use_mxfp8_decoder, 1, dev_pred);
-                    int32_t next_tok = 0;
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(&next_tok, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                    // Only 1 final token left: run M=1 CUDA Graph
+                    cudaGraphExec_t exec_m1 = get_or_capture_decode_m1(opts.use_mxfp8_decoder);
+                    h_dec_i32_[0]  = cur_pos;
+                    h_dec_i32_[8]  = kv_len;
+                    h_dec_i32_[16] = cur_tok;
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_dec_i32_, h_dec_i32_, 17 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                    GLMOCR_CUDA_CHECK(cudaGraphLaunch(exec_m1, stream_));
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_dec_i32_ + 24, dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
                     GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    res.generated_ids.push_back(next_tok);
+                    res.generated_ids.push_back(h_dec_i32_[24]);
                     break;
                 }
 
-                // Step A: Draft K tokens sequentially using 1-Layer MTP
-                int32_t tok_in = cur_tok;
-                const bf16* h_in = dev_h_prev;
-                for (int32_t k = 0; k < K; ++k) {
-                    const int32_t p_k = cur_pos + k;
-                    bf16* h_out = (k % 2 == 0) ? dev_h_mtp_a : dev_h_mtp_b;
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_toks_v, &tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos_v,  &p_k,    sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                    decoder_.embed_tokens(dev_toks_v, dev_e_tmp, 1, stream_);
-                    decoder_.forward_mtp(
-                        dev_e_tmp, h_in, dev_pos_v, dev_pos_v, dev_pos_v,
-                        1, (kv_len - 1) + k, kv_, arena_, stream_, opts.use_mxfp8_decoder,
-                        h_out, 1, dev_pred);
-                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(&h_draft[k], dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-                    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    tok_in = h_draft[k];
-                    h_in   = h_out;
-                }
-
-                // Step B: Single Parallel Main Verify Pass (M = K + 1, weights read ONCE from HBM!)
                 const int32_t M_ver = K + 1;
-                h_vin[0]  = cur_tok;
-                h_vpos[0] = cur_pos;
-                for (int32_t k = 0; k < K; ++k) {
-                    h_vin[k + 1]  = h_draft[k];
-                    h_vpos[k + 1] = cur_pos + k + 1;
+                const bool use_graph_step = opts.use_mxfp8_decoder || (M_ver <= 4);
+
+                const int32_t* h_draft = nullptr;
+                const int32_t* h_vpred = nullptr;
+
+                if (use_graph_step) {
+                    // Fused Draft-K + Verify-(K+1) Mega-Graph: ONE launch, ONE sync per K+1 tokens!
+                    cudaGraphExec_t exec_step = get_or_capture_mtp_step(opts.use_mxfp8_decoder, K);
+
+                    h_dec_i32_[16] = cur_tok;
+                    for (int32_t k = 0; k <= K; ++k) {
+                        h_dec_i32_[k]     = cur_pos + k;
+                        h_dec_i32_[8 + k] = (kv_len - 1) + k; // [8+k] = MTP draft k offset; [9] = kv_len = Main verify offset!
+                    }
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_dec_i32_, h_dec_i32_, 17 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                    GLMOCR_CUDA_CHECK(cudaGraphLaunch(exec_step, stream_));
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_dec_i32_ + 17, dev_dec_i32_ + 17, 15 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+                    h_draft = h_dec_i32_ + 17;
+                    h_vpred = h_dec_i32_ + 24;
+                } else {
+                    // Eager fallback for BF16 M_ver >= 5 (cuBLASLt Tensor Core path)
+                    int32_t tok_in = cur_tok;
+                    const bf16* h_in = dev_h_prev;
+                    for (int32_t k = 0; k < K; ++k) {
+                        const int32_t p_k = cur_pos + k;
+                        bf16* h_out = (k % 2 == 0) ? dev_h_mtp_a : dev_h_mtp_b;
+                        GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_toks_v, &tok_in, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                        GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos_v,  &p_k,    sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                        decoder_.embed_tokens(dev_toks_v, dev_e_tmp, 1, stream_);
+                        decoder_.forward_mtp(
+                            dev_e_tmp, h_in, dev_pos_v, dev_pos_v, dev_pos_v,
+                            1, (kv_len - 1) + k, kv_, decode_scratch_, stream_, opts.use_mxfp8_decoder,
+                            h_out, 1, dev_pred);
+                        GLMOCR_CUDA_CHECK(cudaMemcpyAsync(&h_draft_fallback[k], dev_pred, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                        GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                        tok_in = h_draft_fallback[k];
+                        h_in   = h_out;
+                    }
+                    h_vin_fallback[0]  = cur_tok;
+                    h_vpos_fallback[0] = cur_pos;
+                    for (int32_t k = 0; k < K; ++k) {
+                        h_vin_fallback[k + 1]  = h_draft_fallback[k];
+                        h_vpos_fallback[k + 1] = cur_pos + k + 1;
+                    }
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_toks_v, h_vin_fallback,  M_ver * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos_v,  h_vpos_fallback, M_ver * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                    decoder_.embed_tokens(dev_toks_v, dev_h_ver, M_ver, stream_);
+                    decoder_.forward_main(
+                        dev_h_ver, dev_pos_v, dev_pos_v, dev_pos_v, M_ver, kv_len,
+                        kv_, decode_scratch_, stream_, opts.use_mxfp8_decoder, M_ver, dev_pred);
+                    GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_vpred_fallback, dev_pred, M_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                    GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    h_draft = h_draft_fallback;
+                    h_vpred = h_vpred_fallback;
                 }
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_toks_v, h_vin,  M_ver * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(dev_pos_v,  h_vpos, M_ver * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                decoder_.embed_tokens(dev_toks_v, dev_h_ver, M_ver, stream_);
-                decoder_.forward_main(
-                    dev_h_ver, dev_pos_v, dev_pos_v, dev_pos_v, M_ver, kv_len,
-                    kv_, arena_, stream_, opts.use_mxfp8_decoder, M_ver, dev_pred);
-                GLMOCR_CUDA_CHECK(cudaMemcpyAsync(h_vpred, dev_pred, M_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-                GLMOCR_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
                 // Step C: Exact Greedy Longest-Prefix Acceptance (+ 1 bonus token)
                 int32_t n_acc = 0;
@@ -315,19 +456,27 @@ GenerateResult GlmOcrEngine::generate_ocr(
                 if (hit_stop) break;
 
                 // Step D: Sync h_prev & refresh MTP KV slots [kv_len .. kv_len + n_acc - 1] with TRUE main hiddens!
+                const bool use_graph_sync = use_graph_step && (opts.use_mxfp8_decoder || (n_acc <= 4));
+                cudaGraphExec_t exec_sync = (n_acc > 0 && use_graph_sync)
+                    ? get_or_capture_mtp_sync(opts.use_mxfp8_decoder, n_acc)
+                    : nullptr;
+
                 GLMOCR_CUDA_CHECK(cudaMemcpyAsync(
                     dev_h_prev, dev_h_ver + static_cast<size_t>(n_acc) * D,
                     static_cast<size_t>(D) * sizeof(bf16),
                     cudaMemcpyDeviceToDevice, stream_));
 
                 if (n_acc > 0) {
-                    // dev_toks_v[1..n_acc] already holds h_draft[0..n_acc-1] and dev_pos_v[1..n_acc] holds cur_pos+1..cur_pos+n_acc!
-                    decoder_.embed_tokens(dev_toks_v + 1, dev_e_tmp, n_acc, stream_);
-                    decoder_.forward_mtp(
-                        dev_e_tmp, dev_h_ver,
-                        dev_pos_v + 1, dev_pos_v + 1, dev_pos_v + 1,
-                        n_acc, kv_len, kv_, arena_, stream_, opts.use_mxfp8_decoder,
-                        dev_h_sync, 0, nullptr);
+                    if (exec_sync != nullptr) {
+                        GLMOCR_CUDA_CHECK(cudaGraphLaunch(exec_sync, stream_));
+                    } else {
+                        decoder_.embed_tokens(dev_toks_v + 1, dev_e_tmp, n_acc, stream_);
+                        decoder_.forward_mtp(
+                            dev_e_tmp, dev_h_ver,
+                            dev_pos_v + 1, dev_pos_v + 1, dev_pos_v + 1,
+                            n_acc, kv_len, kv_, decode_scratch_, stream_, opts.use_mxfp8_decoder,
+                            dev_h_sync, 0, nullptr);
+                    }
                 }
 
                 kv_len  += (n_acc + 1);
